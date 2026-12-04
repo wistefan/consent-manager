@@ -3,6 +3,11 @@ import jwt, { JwtPayload } from "jsonwebtoken";
 import Participant from "../models/Participant/Participant.model";
 import UserIdentifier from "../models/UserIdentifier/UserIdentifier.model";
 import User from "../models/User/User.model";
+import { resolveTokenRoute } from "../libs/jwt/externalIdentity";
+import {
+  authenticateExternalToken,
+  sendExternalAuthError,
+} from "./externalAuth";
 
 type DecodedServiceJWT = {
   serviceKey: string;
@@ -40,6 +45,28 @@ export const verifyParticipantJWT = async (
     return res.status(401).json({
       message: "'" + token + "' is not a valid authorization token",
     });
+  }
+
+  try {
+    if (resolveTokenRoute(token) === "external") {
+      const { claims, identity } = await authenticateExternalToken(token);
+      if (!identity.participant) {
+        return res
+          .status(401)
+          .json({ success: false, message: "Unauthorized resource" });
+      }
+      req.decodedToken = claims;
+      req.userParticipant = { id: identity.participant.id };
+      // Deliberately not written to the session: an external token has to be
+      // re-verified on every request, otherwise the issuer's expiry and
+      // revocation stop applying for the lifetime of the session cookie.
+      return next();
+    }
+  } catch (error) {
+    return sendExternalAuthError(error, res, next, (message) => ({
+      success: false,
+      message,
+    }));
   }
 
   const buff = Buffer.from(data[1], "base64");
@@ -149,19 +176,40 @@ export const verifyUserJWT = async (
     });
 
     if (userExisitingIdentifier) {
+      // A User already links this identifier — authenticate as that User.
       req.user = {
         id: userExisitingIdentifier._id,
       };
       next();
     } else {
+      // Exclude incomplete guardian-managed accounts from the email-based auto-link:
+      // a child account without a password may legitimately share its email with
+      // a guardian (or another user), and silently attaching this identifier to
+      // an incomplete account would entangle distinct accounts.
+      if (!userIdentifier.email) {
+        req.userIdentifier = {
+          id: userIdentifier._id,
+        };
+        return next();
+      }
+
       const userExisitingEmail = await User.findOne({
         email: userIdentifier.email,
+        $or: [
+          { guardian: { $eq: null } }, // Autonomous user
+          { password: { $exists: true } }, // OR completed account
+        ],
       });
 
       if (!userExisitingEmail) {
-        return res
-          .status(401)
-          .json({ message: "User with email doesn't exist" });
+        // No User links this identifier yet (e.g. the user is registered on
+        // only one side of the contract). Don't reject — carry the resolved
+        // userIdentifier so the controller can resolve it and drive
+        // consumer-side registration.
+        req.userIdentifier = {
+          id: userIdentifier._id,
+        };
+        return next();
       }
 
       if (
@@ -188,6 +236,22 @@ export const verifyUserJWT = async (
     }
 
     const token = authHeader.slice(7);
+
+    try {
+      if (resolveTokenRoute(token) === "external") {
+        const { claims, identity } = await authenticateExternalToken(token);
+        if (!identity.user) {
+          return res.status(401).json({ message: "Invalid or expired token" });
+        }
+        req.decodedToken = claims;
+        req.user = { id: identity.user.id };
+        return next();
+      }
+    } catch (error) {
+      return sendExternalAuthError(error, res, next, (message) => ({
+        message,
+      }));
+    }
 
     try {
       const decodedToken = jwt.verify(

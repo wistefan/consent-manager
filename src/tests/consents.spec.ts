@@ -356,6 +356,62 @@ describe("Consent Routes Tests", function () {
     expect(response.body.piiProcessing.privacyNotice).to.equal(privacyNoticeId);
   });
 
+  // giveChildConsent (guardian consents on behalf of a managed child)
+  it("giveChildConsent", async () => {
+    const User = mongoose.model("User");
+    const UserIdentifier = mongoose.model("UserIdentifier");
+    const Consent = mongoose.model("Consent");
+
+    const childEmail = "child@consents.test";
+    const child = await User.create({
+      firstName: "Child",
+      lastName: "Test",
+      email: childEmail,
+      guardian: new mongoose.Types.ObjectId(userId),
+    });
+    const childProviderIdentifier = await UserIdentifier.create({
+      attachedParticipant: providerId,
+      email: childEmail,
+      identifier: "providerChildIdentifier1",
+      user: child._id,
+    });
+    const childConsumerIdentifier = await UserIdentifier.create({
+      attachedParticipant: consumerId,
+      email: childEmail,
+      identifier: "consumerChildIdentifier1",
+      user: child._id,
+    });
+    await User.updateOne(
+      { _id: child._id },
+      {
+        $push: {
+          identifiers: {
+            $each: [childProviderIdentifier._id, childConsumerIdentifier._id],
+          },
+        },
+      }
+    );
+
+    setupnockMocks(providerBase64);
+    const response = await supertest(serverInstance.app)
+      .post(`/v1/guardianship/children/${child._id}/consents`)
+      .send({ privacyNoticeId: privacyNoticeId, event: "given" })
+      .set("Authorization", userJwt)
+      .expect(201);
+    expect(response.body.event[0].eventState).to.equal("consent given");
+    expect(response.body.piiProcessing.privacyNotice).to.equal(privacyNoticeId);
+
+    // The consent belongs to the child and records the guardian as the actor
+    const consent: any = await Consent.findOne({
+      providerUserIdentifier: childProviderIdentifier._id,
+      privacyNotice: privacyNoticeId,
+    }).lean();
+    expect(consent).to.not.be.null;
+    expect(consent.user.toString()).to.equal(child._id.toString());
+    expect(consent.event[0].onBehalf).to.equal(true);
+    expect(consent.event[0].performedBy).to.equal(userId);
+  });
+
   // getUserConsents
   it("should getUserConsents - by user", async () => {
     const response = await supertest(serverInstance.app)

@@ -8,6 +8,8 @@ Before you begin, ensure you have met the following requirements:
 
 - [pnpm](https://pnpm.io/) package manager installed
 - [mongodb with replicaset](https://www.mongodb.com/docs/manual/tutorial/deploy-replica-set/)
+- `git` and network access to github.com — required to pack the `contract-agent`
+  dependency, see [The `contract-agent` dependency](#the-contract-agent-dependency)
 
 ## Installation
 
@@ -16,10 +18,55 @@ Before you begin, ensure you have met the following requirements:
 ```sh
 git clone https://github.com/Prometheus-X-association/consent-manager.git
 cd consent-manager
+
+# `contract-agent` is not published to a registry; it is consumed as a local
+# tarball at vendor/contract-agent.tgz. vendor/ is git-ignored and generated,
+# so this step MUST run before `npm install`.
+npm run vendor:contract-agent
+
 npm install --unsafe-perm
 cp .env.sample .env
 # Configure your environment variables in .env
 ```
+
+#### The `contract-agent` dependency
+
+`contract-agent` is declared in `package.json` as:
+
+```json
+"contract-agent": "file:./vendor/contract-agent.tgz"
+```
+
+`npm run vendor:contract-agent` produces that tarball: it shallow-clones
+[`Prometheus-X-association/contract-consent-agent`](https://github.com/Prometheus-X-association/contract-consent-agent)
+at the pinned tag, runs `npm pack` inside its `contract-agent/` subdirectory and writes the result
+to `vendor/contract-agent.tgz`. No build step is involved — that subdirectory commits its own
+`dist/` and declares `"files": ["dist"]`, so `npm pack` alone yields a complete, installable
+package.
+
+The dependency was previously resolved through `gitpkg.now.sh`, a third-party proxy that rewrote a
+repository subdirectory into an installable tarball on the fly. That service has been shut down and
+now answers every request with `402 Payment Required` / `DEPLOYMENT_DISABLED`, which made
+`npm install` fail for all users, in Docker and in CI alike. Packing the tarball locally removes the
+third-party service from the install path and makes the dependency reproducible and usable in
+restricted build environments.
+
+Re-run `npm run vendor:contract-agent` whenever you remove `vendor/` or change the pinned version.
+The Docker build performs the equivalent step in its own first stage, so no manual action is needed
+there.
+
+##### Upgrading `contract-agent`
+
+The source of truth is **`Prometheus-X-association/contract-consent-agent`**. The pinned version
+appears in two places, and both must be updated together:
+
+| Location | What to change |
+| --- | --- |
+| `package.json` | the `--branch <tag>` argument of the `vendor:contract-agent` script |
+| `docker/app/Dockerfile` | the `CONTRACT_AGENT_REF` (and, if it ever moves, `CONTRACT_AGENT_REPO`) build arg |
+
+After changing the tag, run `npm run vendor:contract-agent && npm install --unsafe-perm` so that
+`package-lock.json` picks up the new tarball.
 
 ### Docker
 
@@ -362,6 +409,383 @@ docker exec -it consent-manager npm run test-agent
 > </details>
 
 For more information see the [Tests definition](https://github.com/Prometheus-X-association/consent-manager/wiki/Tests-definition).
+
+## External IDP / OID4VP token verification
+
+By default the consent manager only accepts JWTs it signed itself (symmetric
+HS256, shared secrets). It can additionally verify JWTs issued by **external
+IDPs / OID4VP login flows**, using signing keys fetched from JWKS endpoints that
+are discovered through each issuer's `.well-known/openid-configuration` document.
+
+The feature is **off by default** and fully additive: when no trusted issuers
+are configured, every token continues to take the existing local HMAC path
+unchanged. Nothing about how users are stored or onboarded changes — the
+existing `email` key is reused as-is.
+
+### How routing works
+
+Each of the three auth middlewares (`verifyUserJWT`, `validateAccessToken`,
+`verifyParticipantJWT`) inspects the token's **unverified** `iss` claim only to
+_select_ a verifier — never to trust a claim:
+
+- No `iss`, a self-issued `iss`, or an `iss` that is not in the trusted set →
+  the existing local HMAC verification (unchanged).
+- An `iss` in `EXTERNAL_OIDC_ISSUERS` → the external verifier.
+
+A token routed to the external verifier never falls back to the local path: if
+external verification fails, the request is rejected.
+
+### What the external verifier checks
+
+Via OIDC discovery and a cached remote JWKS (`jose`), with automatic key
+rotation:
+
+- the signature, against the discovered JWKS for that issuer;
+- `iss` ∈ the configured trusted set, `aud` = `EXTERNAL_OIDC_AUDIENCE`;
+- `exp` and `iat` are **required** to be present, not merely valid when present,
+  so an issuer omitting `exp` cannot produce a token that never expires;
+- the signing algorithm is one of `EXTERNAL_OIDC_ALGS`, which may only contain
+  asymmetric algorithms — a symmetric or `none` entry is rejected at startup;
+- the discovery document's own `issuer` matches the issuer it was fetched for,
+  and both the issuer URL and the advertised `jwks_uri` use `https`.
+
+### Mapping a verified token to a local identity
+
+The value of `EXTERNAL_OIDC_SUBJECT_CLAIM` is matched against:
+
+- `User.email` — the key the consent manager already uses for natural persons.
+  The field is a plain string, so it can equally hold a DID; no schema change is
+  needed to onboard wallet identities.
+- `Participant.did` — for participant-issued tokens.
+
+Two deliberate restrictions:
+
+- The subject is **not** matched against `UserIdentifier`. Those documents are
+  participant-scoped and participant-writable, so matching them would let the
+  party that supplies the value also choose whose account it resolves to.
+  `User.email` is only ever written when a `User` is created; no route updates it.
+- When `EXTERNAL_OIDC_SUBJECT_CLAIM` is `email`, the token must also carry
+  `email_verified: true`. An unverified address is self-asserted by the token
+  holder and cannot carry an account binding.
+
+There is **no just-in-time provisioning**: a valid external token whose subject
+does not resolve to an existing local record is rejected with `401`. Onboarding
+stays with the existing `/users/register` endpoints. A subject that resolves to
+more than one record is also rejected rather than matched arbitrarily.
+
+External identities are **not cached in the session**, so the issuer's expiry
+and revocation keep applying on every request.
+
+### Response codes
+
+| Situation                                                                         | Status                       |
+| --------------------------------------------------------------------------------- | ---------------------------- |
+| Token invalid, expired, or its subject unknown                                    | `401` with a uniform message |
+| Trusted issuer unreachable, timing out, or serving an unusable discovery document | `503`                        |
+
+The `401` message is identical for every cause, so the response is not an oracle
+for which check failed or whether a subject is enrolled. Specific reasons are
+logged.
+
+### Configuration
+
+| Env var                         | Meaning                                                                                | Default                             |
+| ------------------------------- | -------------------------------------------------------------------------------------- | ----------------------------------- |
+| `EXTERNAL_OIDC_ISSUERS`         | Comma-separated list of trusted issuer URLs, `https` only (must match the token `iss`) | _(empty = feature off)_             |
+| `EXTERNAL_OIDC_AUDIENCE`        | Expected `aud` claim                                                                   | _(required when issuers set)_       |
+| `EXTERNAL_OIDC_ALGS`            | Allowed signing algorithms; asymmetric only                                            | `RS256,ES256,EdDSA`                 |
+| `EXTERNAL_OIDC_SUBJECT_CLAIM`   | Claim matched against `User.email` / `Participant.did`                                 | `sub`                               |
+| `EXTERNAL_OIDC_DISCOVERY_TTL`   | Discovery + JWKS cache lifetime (seconds)                                              | `3600`                              |
+| `EXTERNAL_OIDC_DISCOVERY_PATH`  | Path appended to each issuer URL to fetch its discovery document                       | `/.well-known/openid-configuration` |
+| `EXTERNAL_OIDC_HTTP_TIMEOUT`    | Discovery / JWKS request timeout (milliseconds)                                        | `5000`                              |
+| `EXTERNAL_OIDC_CLOCK_TOLERANCE` | Leeway on `exp` / `nbf` (seconds)                                                      | `30`                                |
+
+Not every issuer serves discovery at the well-known location — a FIWARE
+VCVerifier, for instance, exposes it under a per-service path — hence
+`EXTERNAL_OIDC_DISCOVERY_PATH`. A value without a leading slash is normalised.
+
+The JWKS fetch goes through `node:https` inside `jose` rather than the axios
+instance, so it honours the standard `HTTPS_PROXY` / `HTTP_PROXY` and `NO_PROXY`
+environment variables directly. This matters for an in-cluster deployment whose
+verifier is only reachable through a forward proxy.
+
+The configuration is parsed and validated during `startServer`, so a bad value
+fails the process at startup rather than on the first authenticated request.
+Setting `EXTERNAL_OIDC_ISSUERS` without `EXTERNAL_OIDC_AUDIENCE` is rejected, as
+is a cleartext issuer URL, a symmetric algorithm, or a non-numeric timeout.
+
+```.dotenv
+# Example: trust one external IDP
+EXTERNAL_OIDC_ISSUERS=https://idp.example.org
+EXTERNAL_OIDC_AUDIENCE=consent-manager
+EXTERNAL_OIDC_ALGS=RS256,ES256,EdDSA
+EXTERNAL_OIDC_SUBJECT_CLAIM=sub
+EXTERNAL_OIDC_DISCOVERY_TTL=3600
+EXTERNAL_OIDC_DISCOVERY_PATH=/.well-known/openid-configuration
+EXTERNAL_OIDC_HTTP_TIMEOUT=5000
+EXTERNAL_OIDC_CLOCK_TOLERANCE=30
+```
+
+### End-to-end example
+
+1. A user logs in through an external IDP / OID4VP flow and receives an access
+   token, e.g. with the (decoded) payload:
+
+   ```json
+   {
+     "iss": "https://idp.example.org",
+     "aud": "consent-manager",
+     "sub": "user@example.org",
+     "iat": 1755596400,
+     "exp": 1755600000
+   }
+   ```
+
+2. The subject must correspond to an existing local identity: a `User` whose
+   `email` is `user@example.org`, or a `Participant` whose `did` is that value.
+   To key a user on a DID instead, store the DID in that user's `email` field
+   and set `EXTERNAL_OIDC_SUBJECT_CLAIM=sub` with the wallet's DID as `sub`.
+
+3. The client calls a protected endpoint with the token:
+
+   ```sh
+   curl -H "Authorization: Bearer <external-token>" \
+     http://localhost:3000/v1/users/me
+   ```
+
+4. The consent manager discovers
+   `https://idp.example.org/.well-known/openid-configuration`, checks that the
+   document describes that issuer, fetches the `jwks_uri`, verifies the signature
+   and claims, maps the subject to the local user, and processes the request. An
+   unknown subject yields `401`; an unreachable issuer yields `503`.
+
+### Known limitations
+
+`Participant.did` is a pre-existing field that was never queried before this
+feature, and nothing populates it with a DID today — the schema declares it
+`required: true, default: ""`, `POST /participants` accepts whatever the caller
+supplies, and existing data holds catalogue URLs or empty strings. So the
+participant branch matches nothing until a convention for that field is agreed.
+
+`registerParticipant` now rejects a `did` that is already taken, but that check
+is application-level: it does not cover rows that already share a value, and two
+concurrent registrations can still both pass it. The field wants a unique index
+before anything relies on it. Until then an ambiguous match is rejected rather
+than resolved arbitrarily.
+
+The subject is matched on its own, not on the `(issuer, subject)` pair. With more
+than one entry in `EXTERNAL_OIDC_ISSUERS`, any trusted issuer can assert a subject
+belonging to another. Until the identity model carries the issuer, configure a
+single trusted issuer, or only issuers that are authoritative for disjoint
+subject namespaces.
+## Guardianship
+
+### 1. Purpose
+
+A minor cannot validly give consent for the processing of their personal data. The consent manager therefore allows a **legal guardian** to:
+
+- be attached to one or more **child accounts**;
+- give, view and manage consents **on behalf of** those children.
+  A consent given on behalf of a child belongs to the **child**, never to the guardian, while keeping a trace of the guardian who performed it.
+
+---
+
+### 2. Concepts
+
+| Concept               | Description                                                                                                                   |
+| :-------------------- | :---------------------------------------------------------------------------------------------------------------------------- |
+| **Guardian**          | A regular Consent user who is the legal guardian of one or more children.                                                     |
+| **Child**             | A **managed account** (no password) representing a minor. Created only through the dataspace connector.                       |
+| **Guardianship**      | The relationship between a guardian and a child. Created as **pending**, becomes **validated** once the guardian confirms it. |
+| **Consent on behalf** | A consent stored on the child (`user = childId`) whose event records `onBehalf = true` and `performedBy = guardianId`.        |
+
+> There is no endpoint or screen to create a child from PDI. Child accounts are created by the connector only.
+
+---
+
+### 3. Lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pending: Connector registers child (202)
+    Pending --> Validated: Guardian confirms via email link
+    Validated --> Consenting: Guardian selects child in consent screen
+    Consenting --> Validated: Consent recorded on the child
+    Validated --> ManagedWithPassword: "Invite to complete account" (optional)
+```
+
+1. **Pending** — the connector registers the child with a `legalGuardian`. The consent manager returns `202` and emails the guardian a validation link.
+2. **Validated** — the guardian confirms; the child appears in the guardian's _Associated users_ list with the **Managed account** badge.
+3. **Consenting** — the guardian can now consent on behalf of the child.
+4. _(Optional)_ **Invite to complete account** lets an existing managed child set their own password. It does not create a child.
+
+---
+
+### 4. Child registration (from the connector)
+
+The connector calls the consent manager to register the child and attach the guardian.
+
+**Payload received from the connector:**
+
+```json
+{
+  "firstName": "Test",
+  "lastName": "Child1",
+  "internalID": "child-001",
+  "legalGuardian": "<guardian PDI user id or guardian email>"
+}
+```
+
+| Field           | Required | Description                                          |
+| :-------------- | :------- | :--------------------------------------------------- |
+| `firstName`     | yes      | Child's first name.                                  |
+| `lastName`      | yes      | Child's last name. Displayed as "First Last" in PDI. |
+| `internalID`    | yes      | Child identifier in the participant's own system.    |
+| `legalGuardian` | yes      | Guardian identifier: PDI user id **or** email.       |
+
+**Behaviour:**
+
+- The child account is created as a managed account (no password).
+- A **pending** guardianship is created between the child and the guardian.
+- A validation email containing a tokenized link is sent to the guardian.
+- **Response:** `202 Accepted` (pending).
+  > **TODO:** document the exact consent-manager route called by the connector and the error responses (unknown guardian, duplicate `internalID`, etc.).
+
+---
+
+### 5. Guardianship validation
+
+**Link sent by email:** `<PDI_URL>/validate-guardianship?token=<TOKEN>`
+
+| Case                   | PDI behaviour                                                                                                                    |
+| :--------------------- | :------------------------------------------------------------------------------------------------------------------------------- |
+| Guardian not logged in | Shows _"You must be logged in to validate the guardianship."_ with a **Log in** link. The guardian logs in and reopens the link. |
+| Guardian logged in     | Shows **Validate guardianship** with a **Confirm** button.                                                                       |
+| After **Confirm**      | Notification _"Guardianship validated. The child now appears in your list."_ and redirect to `/private/children`.                |
+
+The token must be validated against the **logged-in guardian**: only the guardian targeted by the pending guardianship can confirm it.
+
+> **TODO:** document the validation route, token expiry and behaviour on an expired/already-used token.
+
+---
+
+### 6. Consent on behalf of a child
+
+#### Endpoint
+
+```http
+POST /guardianship/children/:childId/consents
+```
+
+Called by PDI when the guardian selects a child in the **Give this consent for** selector and clicks **Accept**.
+
+#### Rules
+
+- The caller must be authenticated as a guardian.
+- A **validated** guardianship must exist between the caller and `:childId`.
+- The consent is created with `user = childId`, not the guardian.
+- The consent event records the guardian as performer (see [section 7](#7-consent-record-structure)).
+
+#### Comparison with personal consent
+
+| Selector value       | Endpoint used                                   | Consent owner (`user`) | `onBehalf`       |
+| :------------------- | :---------------------------------------------- | :--------------------- | :--------------- |
+| **Myself** (default) | Standard personal consent endpoint              | Guardian               | `false` / absent |
+| **A child**          | `POST /guardianship/children/:childId/consents` | Child                  | `true`           |
+
+> **TODO:** document the request body, response, and error cases (no guardianship, pending guardianship, unknown child).
+
+---
+
+### 7. Consent record structure
+
+A consent given on behalf of a child must satisfy:
+
+| Field                  | Value        |
+| :--------------------- | :----------- |
+| `user`                 | `childId`    |
+| `event[0].onBehalf`    | `true`       |
+| `event[0].performedBy` | `guardianId` |
+
+Illustrative excerpt:
+
+```json
+{
+  "user": "<childId>",
+  "event": [
+    {
+      "onBehalf": true,
+      "performedBy": "<guardianId>"
+    }
+  ]
+}
+```
+
+This guarantees that:
+
+- the consent appears in the child's consent list;
+- the consent does **not** appear in the guardian's personal consent list;
+- the audit trail shows which guardian acted for the child.
+
+---
+
+### 8. PDI integration
+
+#### Pages
+
+| Page                  | URL                              | Purpose                                                                                                                                         |
+| :-------------------- | :------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------- |
+| Associated users      | `/private/children`              | List of the guardian's children (cards with **Managed account** badge). States that new child accounts are created via the dataspace connector. |
+| Child consents        | `/private/children/:childId`     | **Consents of {child name}**, reached via **Manage consents** on a child card.                                                                  |
+| My consents           | `/private/home`                  | Guardian's own consents only.                                                                                                                   |
+| Validate guardianship | `/validate-guardianship?token=…` | Guardian confirms a pending guardianship.                                                                                                       |
+
+#### "Give this consent for" selector
+
+- Displayed in the consent window, just above the action buttons, with the description _"Choose whether you consent for yourself or on behalf of one of your children."_
+- Only shown if the guardian has **at least one validated child**.
+- Default value: **Myself**.
+- Options: **Myself** + each child displayed as "First Last".
+- **Hidden** on the per-child page (`/private/children/:childId`) and in edit mode: it is meant for the embedded/personal consent flow (the one used by the VisionsTrust Tech Space consent iframe).
+
+---
+
+### 9. Testing and verification
+
+#### Functional test
+
+1. Register a child via the connector with a known guardian → expect `202`.
+2. Confirm the guardianship from the emailed link → child visible in `/private/children`.
+3. From the VisionsTrust Tech Space consent iframe, log in as the guardian, select the child, accept.
+4. Open **Associated users** → child card → **Manage consents**.
+   - ✅ The consent is listed under the child.
+5. Open **My consents**.
+   - ✅ The consent is **not** listed for the guardian.
+
+#### Non-regression
+
+Repeat step 3 with **Myself** selected:
+
+- ✅ The consent is recorded on the guardian (normal personal consent) and appears in **My consents**.
+
+#### Database check
+
+- ✅ `user = childId`
+- ✅ `event[0].onBehalf = true`
+- ✅ `event[0].performedBy = guardianId`
+
+---
+
+### 10. Troubleshooting
+
+| Symptom                                                 | Likely cause                                                                                                        |
+| :------------------------------------------------------ | :------------------------------------------------------------------------------------------------------------------ |
+| Selector **Give this consent for** not shown            | Guardian has no validated child (child not created, or guardianship still pending).                                 |
+| Selector not shown on `/private/children/:childId`      | Expected: hidden on the per-child page and in edit mode.                                                            |
+| Child missing from _Associated users_                   | Guardianship not confirmed yet, or `legalGuardian` did not match the guardian's id/email.                           |
+| _"You must be logged in to validate the guardianship."_ | Log in as the guardian, then reopen the email link.                                                                 |
+| Consent appears under the guardian instead of the child | **Myself** was selected, or the standard endpoint was called instead of `/guardianship/children/:childId/consents`. |
+| Looking for "Add child" in PDI                          | By design, children are created only through the connector.                                                         |
 
 ## Contributing
 
